@@ -87,7 +87,7 @@ TINY_TILES_MATMUL_COMBINATIONS += sweep_matmul_tile_shape_pairs(
 
 def _not_covered_elsewhere(matmul_config) -> bool:
     """Stochastic rounding off with no transpose is the plain matmul: test_matmul
-    checks those full tiles and test_math_matmul those tiny tiles."""
+    checks those full and tiny tiles."""
     return (
         matmul_config.stochastic_rnd != StochasticRounding.No
         or matmul_config.face_layout_config.unpack_transpose_faces != Transpose.No
