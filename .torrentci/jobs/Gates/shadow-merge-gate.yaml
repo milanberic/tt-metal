@@ -37,3 +37,16 @@ dashboards:
       - job: release-build
         when:
           changed: [cmake, any-code, docs, ttsim-ci, image]
+      # llk-perf-merge-gate-measure, blackhole legs.
+      - job: llk-perf-merge-gate-p150b-g1
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g2
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g3
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g4
+        when:
+          changed: [llk-perf]
