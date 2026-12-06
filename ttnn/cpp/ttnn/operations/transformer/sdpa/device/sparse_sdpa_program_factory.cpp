@@ -6,7 +6,7 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -235,8 +235,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
 }
 
 // The KV staging layout's alignments (kv_stage::Alignment), also passed to the reader and writer.
-::sparse_sdpa::kv_stage::Alignment stage_alignment() {
-    return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
+::sparse_sdpa::kv_stage::Alignment stage_alignment(const tt::tt_metal::distributed::MeshDevice& device) {
+    const auto props = tt::tt_metal::experimental::get_device_properties(device);
+    return {props.node_local_mem_alignment(), props.dram_alignment()};
 }
 
 // CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
@@ -334,9 +335,9 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         const uint64_t reserved = used + STAGE_L1_HEADROOM_BYTES + cb_align;
         const auto pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
         const uint32_t stage_pages = pages / STAGE_PAGE_STEP * STAGE_PAGE_STEP;
+        const auto stage_align = stage_alignment(*t.q.device());
         if (ks::supported(bc, chunk_local, banks) &&
-            ks::cap_blocks(
-                stage_pages, slot_bytes, num_cores, ks::run_rows(bc, chunk_local, banks), stage_alignment()) > 0) {
+            ks::cap_blocks(stage_pages, slot_bytes, num_cores, ks::run_rows(bc, chunk_local, banks), stage_align) > 0) {
             plan.stage_pages = stage_pages;
         }
     }
@@ -385,13 +386,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         }
     }
     // KV staging (kv_stage): staged rows sit in slots of the kv page stride (DRAM-aligned, like the source).
+    const auto stage_align = stage_alignment(*device);
     const std::vector<uint32_t> stage_ct = {
         stage_pages,
         num_cores,
         cb_stage,
         static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
-        stage_alignment().l1,
-        stage_alignment().dram};
+        stage_align.l1,
+        stage_align.dram};
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's
