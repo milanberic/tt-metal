@@ -175,7 +175,12 @@ constexpr bool matmul_row_end_fold_k = true;
 #else
 constexpr bool matmul_row_end_fold_k = false;
 #endif
+// Wormhole and Quasar _llk_math_dest_section_done_ has no next_op_sets_base or main_section_end: they take main's template arguments
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, next_op_sets_base, false /*main_section_end*/
+#else
 #define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
 #ifdef ARCH_BLACKHOLE
 #define MATMUL_MATH_DEFAULT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, matmul_reuse_dir_k, matmul_row_end_fold_k
 #define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, 0, false, false, matmul_reuse_dir_k, matmul_row_end_fold_k
@@ -289,6 +294,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     DYN_MATMUL(j);
                 }
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en;
                 _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }
