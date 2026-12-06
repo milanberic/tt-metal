@@ -12,6 +12,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DEST_ACC_MODES,
+    DestAccumulation,
     DestSync,
     StochasticRounding,
     Transpose,
@@ -33,6 +34,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     IN_TILE_DIMS,
     MATH_FIDELITY,
+    MATMUL_STREAM_NARROW,
     NUM_FACES,
     PARTIAL_FACE,
     STOCHASTIC_ROUNDING,
@@ -84,11 +86,37 @@ TINY_TILES_MATMUL_COMBINATIONS += sweep_matmul_tile_shape_pairs(
     MATMUL_FORMATS, DEST_ACC_MODES, MATMUL_TINY_IN0_PAIRS, kt_dims=(2,)
 )
 
+# Full sync Bfp8_b with a 16-bit DEST takes the 8-bit stream of _llk_unpack_AB_matmul_stream_narrow_ (MATMUL_STREAM_NARROW.for_block): whole and
+# partial face tiles, with the streamed operand in1 (ct >= rt) or in0 (rt > ct), alternating the config contexts call by call; golden compared.
+STREAM_NARROW_FORMATS = input_output_formats([DataFormat.Bfp8_b])
+STREAM_NARROW_COMBINATIONS = (
+    sweep_matmul(
+        STREAM_NARROW_FORMATS,
+        [DestAccumulation.No],
+        [StochasticRounding.No],
+        [DestSync.Full],
+    )
+    + sweep_tiny_tiles_matmul(
+        STREAM_NARROW_FORMATS,
+        [DestAccumulation.No],
+        [StochasticRounding.No],
+        [DestSync.Full],
+    )
+    + sweep_matmul_tile_shape_pairs(
+        STREAM_NARROW_FORMATS,
+        [DestAccumulation.No],
+        MATMUL_TILE_SHAPE_PAIRS,
+        dest_sync=DestSync.Full,
+    )
+)
+
 
 @pytest.mark.nightly
 @parametrize(
     math_fidelity=ALL_MATH_FIDELITIES,
-    matmul_config=MATMUL_COMBINATIONS + TINY_TILES_MATMUL_COMBINATIONS,
+    matmul_config=MATMUL_COMBINATIONS
+    + TINY_TILES_MATMUL_COMBINATIONS
+    + STREAM_NARROW_COMBINATIONS,
 )
 def test_unpack_matmul(
     math_fidelity,
@@ -181,6 +209,15 @@ def test_unpack_matmul(
             MATH_FIDELITY(math_fidelity),
             THROTTLE_LEVEL(0),
             DEST_SYNC(matmul_config.dest_sync),
+            *MATMUL_STREAM_NARROW.for_block(
+                formats,
+                dest_acc,
+                matmul_config.dest_sync,
+                matmul_config.tile_dimensions.ct_dim,
+                matmul_config.tile_dimensions.rt_dim,
+                matmul_config.tile_dimensions.in0_tile_r_dim,
+                math_fidelity=math_fidelity,
+            ),
         ],
         runtimes=[
             TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
