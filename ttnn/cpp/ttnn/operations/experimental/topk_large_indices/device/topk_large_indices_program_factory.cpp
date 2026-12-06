@@ -95,7 +95,8 @@ void set_runtime_args(
         runtime_args.search_len;
     // The row assignment depends on the row count and, through the column split, on the chunk count. It uses the
     // physical width, as in metadata mode: the kernels bound each row (or half row) by search_len on the device, so
-    // a new valid_length changes only the common args above, not every core's.
+    // a new valid_length changes only the common args above, not every core's (#66654). A two-level program also
+    // picks its mode on device, so both modes share this assignment.
     const uint32_t input_width = input.logical_shape()[-1];
     const uint32_t num_chunks = tt::div_up(input_width, shared.llk_k);
     if (shared.num_rows == runtime_args.num_rows && shared.num_chunks == num_chunks) {
@@ -118,42 +119,126 @@ void set_runtime_args(
             shared.cores[i],
             i);
         if (!shared.row_split) {
-            tt::tt_metal::SetRuntimeArgs(
-                program, shared.reader_kernel_id, assignment.core, {assignment.start_row, assignment.num_rows});
+            // Without row_split the kernels read no split slots. A two-level reader keeps them (zero), since its
+            // core index follows them.
+            std::vector<uint32_t> reader_rt = {assignment.start_row, assignment.num_rows};
+            if (shared.two_level) {
+                reader_rt.insert(reader_rt.end(), {0, 0, 0, i});
+            }
+            tt::tt_metal::SetRuntimeArgs(program, shared.reader_kernel_id, assignment.core, reader_rt);
             tt::tt_metal::SetRuntimeArgs(program, shared.compute_kernel_id, assignment.core, {assignment.num_rows});
             tt::tt_metal::SetRuntimeArgs(
                 program, shared.writer_kernel_id, assignment.core, {assignment.start_row, assignment.num_rows});
             continue;
         }
+        // A two-level reader adds its own slots after the split layout.
         const uint32_t has_split = assignment.has_split ? 1u : 0u;
         const uint32_t second_half = assignment.second_half ? 1u : 0u;
         const auto partner = assignment.has_split
                                  ? device->worker_core_from_logical_core(assignments[assignment.partner_index].core)
                                  : CoreCoord{0, 0};
-        tt::tt_metal::SetRuntimeArgs(
-            program,
-            shared.reader_kernel_id,
-            assignment.core,
-            {assignment.start_row, assignment.num_rows, assignment.split_row, has_split, second_half});
-        tt::tt_metal::SetRuntimeArgs(
-            program, shared.compute_kernel_id, assignment.core, {assignment.num_rows, has_split, second_half});
-        tt::tt_metal::SetRuntimeArgs(
-            program,
-            shared.writer_kernel_id,
-            assignment.core,
-            {assignment.start_row,
-             assignment.num_rows,
-             has_split,
-             second_half,
-             static_cast<uint32_t>(partner.x),
-             static_cast<uint32_t>(partner.y),
-             assignment.split_row});
+        std::vector<uint32_t> reader_rt = {
+            assignment.start_row, assignment.num_rows, assignment.split_row, has_split, second_half};
+        std::vector<uint32_t> compute_rt = {assignment.num_rows, has_split, second_half};
+        std::vector<uint32_t> writer_rt = {
+            assignment.start_row,
+            assignment.num_rows,
+            has_split,
+            second_half,
+            static_cast<uint32_t>(partner.x),
+            static_cast<uint32_t>(partner.y),
+            assignment.split_row};
+        if (shared.two_level) {
+            reader_rt.push_back(i);
+        }
+        tt::tt_metal::SetRuntimeArgs(program, shared.reader_kernel_id, assignment.core, reader_rt);
+        tt::tt_metal::SetRuntimeArgs(program, shared.compute_kernel_id, assignment.core, compute_rt);
+        tt::tt_metal::SetRuntimeArgs(program, shared.writer_kernel_id, assignment.core, writer_rt);
     }
     shared.num_rows = runtime_args.num_rows;
     shared.num_chunks = num_chunks;
 }
 
+// A two-level program's common args that its hash fixes (row count, width, grid): set once, at creation.
+void set_two_level_fixed_args(
+    tt::tt_metal::Program& program, const TopkLargeIndicesSharedVariables& shared, const tensor_args_t& tensor_args) {
+    if (!shared.two_level) {
+        return;
+    }
+    const auto& input = tensor_args.input_tensor;
+    const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
+    const uint32_t row_bytes = tt::div_up(input.logical_shape()[-1], two_level_block_keys) * input.element_size();
+    const uint32_t num_cores = static_cast<uint32_t>(shared.cores.size());
+    auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.reader_kernel_id);
+    reader_args[topk_common_args::block_max_row_bytes] = row_bytes;
+    reader_args[topk_common_args::two_level_num_input_rows] = num_rows;
+    reader_args[topk_common_args::two_level_num_cores] = num_cores;
+    // The rows the single-level assignment halves across core pairs; stage 3 of each runs in halves on its pair.
+    // row_split implies row_split_possible: the row count and the grid are in a two-level program's hash.
+    const uint32_t split_rows = shared.row_split ? num_rows % num_cores : 0;
+    reader_args[topk_common_args::two_level_split_rows] = split_rows;
+    auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.writer_kernel_id);
+    writer_args[topk_common_args::writer_block_max_row_bytes] = row_bytes;
+    writer_args[topk_common_args::writer_two_level_num_input_rows] = num_rows;
+    const auto coordinator = input.device()->worker_core_from_logical_core(shared.cores.front());
+    reader_args[topk_common_args::reader_coordinator_noc_x] = static_cast<uint32_t>(coordinator.x);
+    reader_args[topk_common_args::reader_coordinator_noc_y] = static_cast<uint32_t>(coordinator.y);
+    writer_args[topk_common_args::writer_two_level_num_cores] = num_cores;
+    writer_args[topk_common_args::writer_two_level_split_rows] = split_rows;
+    for (uint32_t core = 0; core < num_cores; ++core) {
+        const auto noc = input.device()->worker_core_from_logical_core(shared.cores[core]);
+        TT_FATAL(noc.x < 256 && noc.y < 256, "topk_large_indices packs NoC coordinates in 8 bits, got {}", noc);
+        auto& word = writer_args[topk_common_args::writer_two_level_core_coords + core / 2];
+        const uint32_t shift = core % 2 * 16;
+        word |= (static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << 8)) << shift;
+    }
+}
+
+// A two-level program's common args that can change between calls: the cutover and the maxima and mode addresses.
+void set_two_level_call_args(
+    tt::tt_metal::Program& program,
+    TopkLargeIndicesSharedVariables& shared,
+    const operation_attributes_t& attrs,
+    const tensor_args_t& tensor_args) {
+    if (!shared.two_level) {
+        return;
+    }
+    const auto& input = tensor_args.input_tensor;
+    // The maxima stage 2 reads: the caller's, else the caller's maxima output, else the program's own. The row count
+    // and width are in the program hash, so the program's own is allocated once and keeps its address for as long as
+    // the program is cached (a captured trace that runs the program needs it cached).
+    const bool own_maxima = !tensor_args.block_max_tensor.has_value() && !tensor_args.block_max_output.has_value();
+    if (own_maxima && !shared.two_level_maxima.has_value()) {
+        shared.two_level_maxima = create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape(
+                    {flattened_rows_excluding_last_dim(input.logical_shape()),
+                     tt::div_up(input.logical_shape()[-1], two_level_block_keys)}),
+                tt::tt_metal::TensorLayout(
+                    DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), DRAM_MEMORY_CONFIG)),
+            input.device());
+    }
+    const uint32_t maxima_address =
+        tensor_args.block_max_tensor.has_value()   ? tensor_args.block_max_tensor->mesh_buffer().address()
+        : tensor_args.block_max_output.has_value() ? tensor_args.block_max_output->mesh_buffer().address()
+                                                   : shared.two_level_maxima->mesh_buffer().address();
+    auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.reader_kernel_id);
+    reader_args[topk_common_args::two_level_cutover] = attrs.two_level_cutover.value_or(two_level_default_cutover);
+    reader_args[topk_common_args::block_max_address] = maxima_address;
+    auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.writer_kernel_id);
+    writer_args[topk_common_args::writer_block_max_address] = maxima_address;
+    writer_args[topk_common_args::mode_output_address] =
+        tensor_args.mode_output.has_value() ? tensor_args.mode_output->mesh_buffer().address() : 0u;
+}
+
 }  // namespace
+
+bool two_level_enabled(const operation_attributes_t& attrs, uint32_t input_last_dim) {
+    // The selection runs at the LLK's K of 2048 and returns the first k ranks of its exact top 2048.
+    return attrs.block_select.has_value() && snap_to_llk_target_k(attrs.k) == LlkTargetK::K2048 &&
+           input_last_dim % two_level_block_keys == 0 && input_last_dim >= two_level_min_width &&
+           input_last_dim <= two_level_max_width;
+}
 
 ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim) {
     const uint32_t llk_k = to_uint32(snap_to_llk_target_k(k));
@@ -280,6 +365,9 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     auto& indices = tensor_return_value;
 
     const uint32_t k = operation_attributes.k;
+    const uint32_t input_width = input.logical_shape()[-1];
+    const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
+    const bool two_level = two_level_enabled(operation_attributes, input_width);
     const auto llk_target_k = snap_to_llk_target_k(k);
     const uint32_t llk_k = to_uint32(llk_target_k);
     const uint32_t tiles_per_sequence = (llk_k + tt::constants::TILE_HW - 1) / tt::constants::TILE_HW;
@@ -313,9 +401,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const uint32_t survivor_bytes = survivor_tiles * survivor_tile_bytes;
 
     const uint32_t cb_depth = 2;
+    // A two-level program gathers its candidate chunks block by block; deeper buffering hides the read latency.
+    const uint32_t input_cb_depth = two_level ? 4 : cb_depth;
     const auto input_cb_config =
         tt::tt_metal::CircularBufferConfig(
-            cb_depth * tiles_per_sequence * input_tile_bytes, {{cb_in, tt::DataFormat::Float16_b}})
+            input_cb_depth * tiles_per_sequence * input_tile_bytes, {{cb_in, tt::DataFormat::Float16_b}})
             .set_page_size(cb_in, input_tile_bytes);
     tt::tt_metal::CreateCircularBuffer(program, all_cores, input_cb_config);
 
@@ -335,7 +425,9 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     }
 
     const bool has_meta = tensor_args.has_valid_length_metadata();
-    if (has_meta) {
+    // A two-level program's compute reads its bounds and mode from the reader's mailbox in scalar mode too.
+    const bool compute_mailbox = has_meta || two_level;
+    if (compute_mailbox) {
         auto meta_cb_config =
             tt::tt_metal::CircularBufferConfig(64, {{cb_meta, tt::DataFormat::UInt32}}).set_page_size(cb_meta, 64);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, meta_cb_config);
@@ -343,13 +435,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
 
     // A row of one chunk cannot be halved, so its program carries no transfer code (multi_chunk_rows and
     // row_split_possible are both in the program hash).
-    const uint32_t row_split = row_split_enabled(
-                                   k,
-                                   flattened_rows_excluding_last_dim(input.logical_shape()),
-                                   input.logical_shape()[-1],
-                                   static_cast<uint32_t>(cores.size()))
-                                   ? 1u
-                                   : 0u;
+    const uint32_t row_split =
+        row_split_enabled(k, num_rows, input_width, static_cast<uint32_t>(cores.size())) ? 1u : 0u;
     uint32_t credit_semaphore_id = 0;
     uint32_t data_semaphore_id = 0;
     if (row_split) {
@@ -366,18 +453,122 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         data_semaphore_id = tt::tt_metal::CreateSemaphore(program, all_cores, 0);
     }
 
+    // Two-level CBs (see kernels/topk_large_indices_two_level.hpp).
+    constexpr uint32_t cb_stage1 = tt::CBIndex::c_7;
+    constexpr uint32_t cb_tiled = tt::CBIndex::c_8;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_9;
+    constexpr uint32_t cb_red = tt::CBIndex::c_10;
+    constexpr uint32_t cb_max = tt::CBIndex::c_11;
+    constexpr uint32_t cb_table = tt::CBIndex::c_12;
+    constexpr uint32_t cb_block_flags = tt::CBIndex::c_13;
+    constexpr uint32_t cb_remote_table = tt::CBIndex::c_14;
+    constexpr uint32_t cb_writer_mailbox = tt::CBIndex::c_15;
+    constexpr uint32_t cb_split_table = tt::CBIndex::c_16;
+    constexpr uint32_t cb_done_words = tt::CBIndex::c_17;
+    using topk_two_level::stage1_batch;
+    // Phase 1 (block maxima computed here), only without the caller's maxima.
+    const bool phase1 = two_level && !tensor_args.block_max_tensor.has_value();
+    if (two_level) {
+        // Stage 3 reads 64 B blocks straight into candidate slots: the DRAM read rule needs the source and the L1
+        // destination congruent modulo 64. Slots are multiples of 64 B from a CB base that the allocator aligns to
+        // the DRAM alignment.
+        const uint32_t cb_alignment = input.device()->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
+        TT_FATAL(
+            cb_alignment % 64 == 0,
+            "topk_large_indices two-level selection needs CB bases aligned to 64 B (allocator alignment {})",
+            cb_alignment);
+        const auto create_cb = [&](uint32_t cb, uint32_t pages, uint32_t page_bytes, tt::DataFormat format) {
+            const auto config =
+                tt::tt_metal::CircularBufferConfig(pages * page_bytes, {{cb, format}}).set_page_size(cb, page_bytes);
+            tt::tt_metal::CreateCircularBuffer(program, all_cores, config);
+        };
+        const uint32_t table_bytes = topk_two_level::selected_blocks * sizeof(uint32_t);
+        // Two items, each a header page (a unit's number, or a row's) and a unit's tiles, which also stage the gather.
+        create_cb(cb_stage1, 2 * (1 + stage1_batch), input_tile_bytes, tt::DataFormat::Float16_b);
+        if (phase1) {
+            create_cb(cb_tiled, stage1_batch, input_tile_bytes, tt::DataFormat::Float16_b);
+            create_cb(cb_scaler, 1, input_tile_bytes, tt::DataFormat::Float16_b);
+            // A unit's block maxima: one packed tile per group of input tiles, drained by the writer one at a time.
+            create_cb(cb_red, stage1_batch / topk_two_level::group_tiles, input_tile_bytes, tt::DataFormat::Float16_b);
+            // The writer's phase-1 staging: one unit of block maxima.
+            create_cb(cb_max, 1, topk_two_level::unit_blocks * input.element_size(), tt::DataFormat::Float16_b);
+        }
+        // The block table, a candidate chunk's page at a time, from the writer to the reader.
+        create_cb(cb_table, topk_two_level::table_pages, topk_two_level::table_page_bytes, tt::DataFormat::UInt32);
+        // The writer's per-block flags, from which it builds the table.
+        const uint32_t flag_bytes = tt::round_up(topk_two_level::flag_words(input_width) * sizeof(uint32_t), 64);
+        create_cb(cb_block_flags, 1, flag_bytes, tt::DataFormat::UInt32);
+        // With split rows, the half of a split row's table its pair's first core sends, and the first core's copy of
+        // its split row's table, kept for the row's output at the end.
+        if (row_split) {
+            create_cb(cb_remote_table, 1, table_bytes / 2, tt::DataFormat::UInt32);
+            create_cb(cb_split_table, 1, table_bytes, tt::DataFormat::UInt32);
+        }
+        // The mode and search length, then a header per item (see topk_two_level::header_row).
+        create_cb(cb_writer_mailbox, 4, 64, tt::DataFormat::UInt32);
+        // A done word per phase-1 unit of this core's rows (see topk_two_level::done_word_offset), then the claim
+        // marks (see topk_two_level::marks_offset) of the units of a full-width search.
+        if (phase1) {
+            const uint32_t max_units = num_rows * tt::div_up(input_width, topk_two_level::unit_keys);
+            create_cb(cb_done_words, 1, topk_two_level::done_cb_bytes(max_units), tt::DataFormat::UInt32);
+        }
+    }
+    // The two-level args, appended after each kernel's own in topk_two_level::CompileArg order. A single-level
+    // program passes the same slots (two_level 0, the rest 0), so each kernel's layout is fixed.
+    std::vector<uint32_t> two_level_args(topk_two_level::num_compile_args);
+    two_level_args[topk_two_level::arg_two_level] = two_level ? 1u : 0u;
+    const auto semaphore = [&](uint32_t initial) { return tt::tt_metal::CreateSemaphore(program, all_cores, initial); };
+    if (two_level) {
+        // half: on the second core of a split pair, the count of its half's table pages that have arrived.
+        two_level_args[topk_two_level::arg_half_sem] = semaphore(0);
+    }
+    if (phase1) {
+        // unit: on the coordinator, the next phase-1 unit to claim. claim: where a core's claims return the counter;
+        // it starts at 0xFFFFFFFF, which no claim returns.
+        two_level_args[topk_two_level::arg_unit_sem] = semaphore(0);
+        two_level_args[topk_two_level::arg_claim_sem] = semaphore(0xFFFFFFFFu);
+        // cleared: on the coordinator, the cores whose done words are cleared for this run. scratch: a core's landing
+        // word for its reads of the coordinator's counters.
+        two_level_args[topk_two_level::arg_cleared_sem] = semaphore(0);
+        two_level_args[topk_two_level::arg_scratch_sem] = semaphore(0);
+        // rows: on the coordinator, the cores sorting a row while phase-1 units remain (see
+        // topk_two_level::row_cap_fifths). rows_return: where a core's row-counter atomics return the counter.
+        two_level_args[topk_two_level::arg_rows_sem] = semaphore(0);
+        two_level_args[topk_two_level::arg_rows_return_sem] = semaphore(0);
+    }
+    two_level_args[topk_two_level::arg_cb_stage1] = cb_stage1;
+    two_level_args[topk_two_level::arg_cb_tiled] = cb_tiled;
+    two_level_args[topk_two_level::arg_cb_scaler] = cb_scaler;
+    two_level_args[topk_two_level::arg_cb_red] = cb_red;
+    two_level_args[topk_two_level::arg_cb_max] = cb_max;
+    two_level_args[topk_two_level::arg_cb_table] = cb_table;
+    two_level_args[topk_two_level::arg_cb_block_flags] = cb_block_flags;
+    two_level_args[topk_two_level::arg_cb_remote_table] = cb_remote_table;
+    two_level_args[topk_two_level::arg_cb_writer_mailbox] = cb_writer_mailbox;
+    two_level_args[topk_two_level::arg_cb_split_table] = cb_split_table;
+    two_level_args[topk_two_level::arg_cb_done_words] = cb_done_words;
+    two_level_args[topk_two_level::arg_block_max_input] = tensor_args.block_max_tensor.has_value() ? 1u : 0u;
+    two_level_args[topk_two_level::arg_mode_output] = tensor_args.mode_output.has_value() ? 1u : 0u;
+    const auto append_two_level_args = [&](std::vector<uint32_t>& compile_args) {
+        compile_args.insert(compile_args.end(), two_level_args.begin(), two_level_args.end());
+    };
+
     std::vector<uint32_t> reader_compile_args = {cb_in, input_chunk_bytes, input_tile_bytes, tiles_per_sequence};
     append_accessor_args(reader_compile_args, input);
     // Keep this block fixed-width so the kernel can use direct compile-argument offsets. The scalar path's
     // placeholders and duplicate input accessor are compiled out.
     reader_compile_args.push_back(has_meta ? 1u : 0u);
-    reader_compile_args.push_back(has_meta ? cb_meta : 0u);
+    reader_compile_args.push_back(compute_mailbox ? cb_meta : 0u);
     reader_compile_args.push_back(has_meta ? operation_attributes.valid_length_offset : 0u);
     append_accessor_args(reader_compile_args, has_meta ? *tensor_args.valid_length_tensor : input);
     // Real-token-end block: accessor only (placeholder when absent). No presence flag -- metadata mode is
     // one flag now, and the kernel reads presence from the common arg's VALUE (0 = uncapped).
     const bool has_vend = tensor_args.has_valid_end_metadata();
     append_accessor_args(reader_compile_args, has_vend ? *tensor_args.valid_end_tensor : input);
+    // The maxima tensor (the caller's, its maxima output, or the program's own) is validated DRAM interleaved like the
+    // input, so the input's accessor args stand in for it; its address and row bytes are runtime args.
+    append_two_level_args(reader_compile_args);
+    append_accessor_args(reader_compile_args, input);
 
     // The reader streams the input rows from DRAM, the heavy traffic; the writer emits k indices per row and
     // the row-split survivor hand-off, so it takes whichever NoC the reader leaves free.
@@ -394,18 +585,15 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .compile_args = reader_compile_args,
             .named_compile_args = {{"row_split", row_split}}});
 
-    const auto body_mode = compute_body_mode(k, input.logical_shape()[-1]);
-    const bool rows_are_multi_chunk = multi_chunk_rows(k, input.logical_shape()[-1]);
-    const bool whole_rows_split = split_whole_rows(
-        k,
-        flattened_rows_excluding_last_dim(input.logical_shape()),
-        input.logical_shape()[-1],
-        static_cast<uint32_t>(cores.size()));
+    const auto body_mode = compute_body_mode(k, input_width);
+    const bool rows_are_multi_chunk = multi_chunk_rows(k, input_width);
+    // A two-level program runs its stages on the whole-row split body, so it always carries it.
+    const bool whole_rows_split =
+        two_level || split_whole_rows(k, num_rows, input_width, static_cast<uint32_t>(cores.size()));
     // The K' 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
     // threads: two sequences of raw 32-bit words, packed out of Dst and unpacked back. Whole rows and
     // block-aligned halves both take it, but only past one segment -- a shorter row never touches the CB.
-    const bool has_acc =
-        llk_k == to_uint32(LlkTargetK::K2048) && whole_rows_split && long_rows(k, input.logical_shape()[-1]);
+    const bool has_acc = llk_k == to_uint32(LlkTargetK::K2048) && whole_rows_split && long_rows(k, input_width);
     if (has_acc) {
         // Same shape as a survivor: two sequences of raw 32-bit words.
         const auto acc_cb_config =
@@ -415,14 +603,15 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     }
 
     std::vector<uint32_t> compute_compile_args = {cb_in, cb_indices, llk_k, static_cast<uint32_t>(body_mode)};
-    compute_compile_args.push_back(has_meta ? 1u : 0u);
-    compute_compile_args.push_back(has_meta ? cb_meta : 0u);
+    compute_compile_args.push_back(compute_mailbox ? 1u : 0u);
+    compute_compile_args.push_back(compute_mailbox ? cb_meta : 0u);
     compute_compile_args.push_back(cb_landing);
     compute_compile_args.push_back(cb_send);
     compute_compile_args.push_back(rows_are_multi_chunk ? 1u : 0u);
     compute_compile_args.push_back(cb_acc);
     // cb_in is CB 0, so the accumulator's presence cannot be inferred from its id being zero.
     compute_compile_args.push_back(has_acc ? 1u : 0u);
+    append_two_level_args(compute_compile_args);
     auto compute_kernel = tt::tt_metal::CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/experimental/topk_large_indices/device/kernels/compute.cpp",
@@ -436,7 +625,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .named_compile_args = {
                 {"row_split", row_split},
                 {"split_whole_rows", whole_rows_split ? 1u : 0u},
-                {"long_rows", long_rows(k, input.logical_shape()[-1]) ? 1u : 0u}}});
+                {"long_rows", long_rows(k, input_width) ? 1u : 0u}}});
 
     std::vector<uint32_t> writer_compile_args = {
         cb_indices,
@@ -452,6 +641,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     writer_compile_args.push_back(data_semaphore_id);
     writer_compile_args.push_back(survivor_tiles);
     writer_compile_args.push_back(survivor_bytes);
+    append_two_level_args(writer_compile_args);
+    // The phase-1 maxima output (always DRAM interleaved), then the mode test output (the indices are the
+    // placeholder when absent).
+    append_accessor_args(writer_compile_args, input);
+    append_accessor_args(writer_compile_args, tensor_args.mode_output.value_or(indices));
 
     auto writer_kernel = tt::tt_metal::CreateKernel(
         program,
@@ -472,16 +666,24 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         .input_shape = input.logical_shape(),
         .valid_length = operation_attributes.valid_length,
         .llk_k = llk_k,
-        .row_split = row_split != 0};
+        .row_split = row_split != 0,
+        .two_level = two_level};
     const uint32_t meta_addr =
         tensor_args.has_valid_length_metadata() ? tensor_args.valid_length_tensor->mesh_buffer().address() : 0u;
     const uint32_t valid_end_addr =
         tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->mesh_buffer().address() : 0u;
-    tt::tt_metal::SetCommonRuntimeArgs(
-        program, reader_kernel, {input.mesh_buffer().address(), meta_addr, 0, 0, valid_end_addr});
-    tt::tt_metal::SetCommonRuntimeArgs(program, compute_kernel, {0});
-    tt::tt_metal::SetCommonRuntimeArgs(program, writer_kernel, {indices.mesh_buffer().address()});
+    std::vector<uint32_t> reader_common = {input.mesh_buffer().address(), meta_addr, 0, 0, valid_end_addr};
+    std::vector<uint32_t> writer_common = {indices.mesh_buffer().address()};
+    if (two_level) {
+        reader_common.resize(topk_common_args::two_level_split_rows + 1, 0);
+        writer_common.resize(topk_common_args::writer_two_level_core_coords + (cores.size() + 1) / 2, 0);
+    }
+    tt::tt_metal::SetCommonRuntimeArgs(program, reader_kernel, reader_common);
+    tt::tt_metal::SetCommonRuntimeArgs(program, compute_kernel, std::vector<uint32_t>(1, 0));
+    tt::tt_metal::SetCommonRuntimeArgs(program, writer_kernel, writer_common);
     set_runtime_args(program, shared, input, operation_attributes.valid_length);
+    set_two_level_fixed_args(program, shared, tensor_args);
+    set_two_level_call_args(program, shared, operation_attributes, tensor_args);
 
     return cached_program_t{std::move(program), std::move(shared)};
 }
@@ -508,10 +710,11 @@ void TopkLargeIndicesProgramFactory::override_runtime_arguments(
     reader_args[topk_common_args::valid_end_address] =
         tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->mesh_buffer().address() : 0u;
     writer_args[topk_common_args::output_address] = tensor_return_value.mesh_buffer().address();
+    set_two_level_call_args(cached_program.program, shared, operation_attributes, tensor_args);
 
     // The cache key fixes k, dtype, grid and compute body mode. Shape and valid_length
     // are runtime controls: update their common arguments when either changes, and
-    // rebuild the per-core row assignment only when the flattened row count changes.
+    // rebuild the per-core row assignment only when the flattened row count or the chunk count changes.
     if (shared.input_shape == input.logical_shape() && shared.valid_length == operation_attributes.valid_length) {
         return;
     }
