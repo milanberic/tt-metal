@@ -39,6 +39,7 @@
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/firmware/firmware_utils.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
+#include <tt-umd/simulation/simulation_connector.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
@@ -87,6 +88,12 @@ std::unordered_set<ChipId> Cluster::simulator_target_devices(const std::filesyst
     const bool umd_discovers_topology = simulator_dir.extension() == ".so" && arch != tt::ARCH::QUASAR;
     std::error_code error;  // An unreadable directory counts as no layout, rather than throwing.
     if (umd_discovers_topology || std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
+        return {};
+    }
+    // A directory of live simulation-server sockets: attach to every chip the host serves (TT_VISIBLE_DEVICES
+    // still narrows it), so several processes can share one simulated system.
+    if (std::filesystem::is_directory(simulator_dir, error) &&
+        umd::SimulationConnector::role_for(simulator_dir) == umd::SimulationConnector::Role::Client) {
         return {};
     }
     return {0};

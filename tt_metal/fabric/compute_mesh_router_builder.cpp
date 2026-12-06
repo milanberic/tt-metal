@@ -598,8 +598,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         // An idle TX queue returns the acknowledgements for its paired RX queue only in a keepalive. At the
         // firmware's period (8000 cycles) that caps one-way traffic; 1000 lifts the cap and costs the link nothing
         // measurable.
+        // ttsim does not model the TX queues' LOCAL_SEQ_UPDATE_TIMEOUT register (any access ends the simulation)
+        // nor the cap it lifts, so leave the firmware's value there.
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
-        edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        if (!fabric_context.get_rtoptions().is_ttsim_simulator()) {
+            edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        }
     }
 
     // Create tensix builder if needed

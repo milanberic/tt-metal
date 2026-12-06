@@ -459,11 +459,20 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // what a real device would produce. Architecture gating still happens downstream (only Blackhole's HAL
     // acts on the flag). The simulator and emule backends cannot model dual-erisc, so force it off for them.
     // ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off too.
+    // ttsim does model the subordinate ERISC (it starts ERISC1 at SUBORDINATE_IERISC_RESET_PC), so
+    // TT_METAL_SIMULATOR_MULTI_ERISC=1 keeps the 2-erisc default on a simulator, e.g. for inter-domain routers.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
         this->runtime_target_device_ == tt::TargetDevice::Emule) {
-        log_info(tt::LogMetal, "Disabling multi-erisc mode with simulator/emule target device");
-        this->enable_2_erisc_mode = false;
+        const bool keep_multi_erisc = this->runtime_target_device_ == tt::TargetDevice::Simulator &&
+                                      is_env_enabled(std::getenv("TT_METAL_SIMULATOR_MULTI_ERISC"));
+        if (!keep_multi_erisc) {
+            log_info(tt::LogMetal, "Disabling multi-erisc mode with simulator/emule target device");
+            this->enable_2_erisc_mode = false;
+        }
         this->disable_l1_ecc_halt = true;
+        // ttsim does not model the ethernet PTP timer (ETH_CTRL_A PTP_TIMER_A_CFR_TIMER_LO, 0xFFB98850) that active
+        // ERISC0's PTP trace stamps read; any access to it ends the simulation.
+        this->eth_ptp_trace = false;
     }
 
     TT_FATAL(
@@ -623,6 +632,18 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_SIMULATOR=/path/to/simulator
         case EnvVarID::TT_METAL_SIMULATOR:
             this->simulator_path = std::string(value);
+            {
+                std::error_code ec;
+                if (std::filesystem::is_directory(this->simulator_path, ec)) {
+                    for (const auto& entry : std::filesystem::directory_iterator(this->simulator_path, ec)) {
+                        const std::string name = entry.path().filename().string();
+                        if (name.starts_with("tt-umd-sim-") && name.ends_with(".sock")) {
+                            this->simulator_is_server_directory = true;
+                            break;
+                        }
+                    }
+                }
+            }
             // Simulator takes precedence over Mock (will be set even if Mock was set first)
             this->runtime_target_device_ = tt::TargetDevice::Simulator;
             break;

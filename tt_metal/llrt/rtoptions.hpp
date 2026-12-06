@@ -465,6 +465,8 @@ class RunTimeOptions {
     // Serve simulation devices over sockets for a debug tool to attach; enable with
     // TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1.
     bool simulator_serve_over_sockets = false;
+    // TT_METAL_SIMULATOR names a directory of live UMD simulation-server sockets: this process is a client.
+    bool simulator_is_server_directory = false;
 
     // Use the DRAM size the soc descriptor declares on the emulator models that back less
     // (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1).
@@ -954,7 +956,10 @@ public:
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
     // UMD picks ttsim over RTL emulation by the .so extension.
-    bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
+    // A UMD simulation-server directory (TT_METAL_SIMULATOR naming the sockets of a ttsim host) counts as ttsim too.
+    bool is_ttsim_simulator() const {
+        return get_simulator_enabled() && (simulator_path.extension() == ".so" || simulator_is_server_directory);
+    }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
