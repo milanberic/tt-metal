@@ -48,6 +48,10 @@ jobs:
     # No keyed CPM cache yet: the VM path takes no cache block until tenstorrent/torrentci#5257 K7.
     artifacts:
       publish:
+        - name: diag.txt
+          path: diag.txt
+          content-type: text/plain
+          retention: dependents
         # For the TSan smoke legs.
         - name: packages-ubuntu-24.04-amd64-TSan-x86_64-linux-clang-20-libstdcpp
           path: packages.tar
@@ -64,27 +68,20 @@ jobs:
               --build-all --enable-ccache --configure-only
               --use-system-sfpi --disable-profiler; }
             - configure
-            # Normalise the downloaded CPM tree (no .git, symlinks or sparse
-            # files) and reconfigure. The precompiled headers' inputs otherwise
-            # differ on every run, so no ccache key matches. Dropping .git
-            # changes no dependency version: google/benchmark and flatbuffers
-            # read `git describe` but fall back to their release numbers, and
-            # GIT_CEILING_DIRECTORIES keeps them from finding tt-metal's .git.
-            - find .cpmcache -name .git -prune -exec rm -rf {} +
-            - >-
-              find .cpmcache -type l -print0 | while IFS= read -r -d '' l; do
-              t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done
-            - find .cpmcache -type l -delete
-            - >-
-              find .cpmcache -type f -size +0 -printf '%S %p\n' | awk '$1 < 1 {sub(/^[^ ]+ /, ""); print}'
-              | while IFS= read -r f; do cp --sparse=never "$f" "$f.dense" && mv "$f.dense" "$f"; done
-            - rm -rf build
-            - configure
       - id: compile
         kind: shell
         shell:
           run:
             - cmake --build build --target install
+      - id: diag
+        kind: shell
+        shell:
+          run:
+            - date -u +%FT%TZ > diag.txt
+            - ccache -s >> diag.txt 2>&1 || true
+            - ccache --print-stats >> diag.txt 2>&1 || true
+            - ccache -p 2>&1 | grep -E "remote|secondary|base_dir|sloppiness|cache_dir|hash_dir" >> diag.txt || true
+            - env | grep -i -E "ccache|CMAKE_C" | sed -E 's/(token|secret|key)=[^ ]*/\1=<redacted>/Ig' >> diag.txt || true
       - id: package
         kind: shell
         shell:
