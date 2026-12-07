@@ -117,7 +117,9 @@ ttnn::Tensor permute_impl(
     bool cnwh = N == 1 && C == 0 && H == 3 && W == 2;
     bool bfloat8_supported = wh || cn || cnwh;
     // Only the WH and CN kernels handle block-float tiles, so bfloat8_b and bfloat4_b go through bfloat16 elsewhere.
-    // A sharded permute that keeps dim 0 runs as transposes, which handle block floats themselves.
+    // A sharded permute that keeps dim 0 runs as transposes, and ttnn::transpose does its own block-float conversion:
+    // only its WH and CN kernels take block-float tiles, and HC converts to bfloat16 and back around the transpose.
+    // So the conversion still happens for such a permute, just inside transpose, not here.
     const bool sharded_transpose_chain = a.is_sharded() && N == 0;
     const DataType input_dtype = formatted_input_tensor.dtype();
     bool typecast = (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&

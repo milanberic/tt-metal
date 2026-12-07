@@ -60,6 +60,7 @@ void bind_permute(nb::module_& mod) {
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED input and output; DRAM-sharded input is also accepted
             - A sharded ROW_MAJOR output, including one whose shard spec the op derives, must have a shard width, in bytes, that is a multiple of the L1 alignment
+            - A sharded ``BFLOAT8_B`` or ``BFLOAT4_B`` input with an L1-sharded output goes through ``BFLOAT16`` for every ``dims`` except the identity, ``(0, 1, 3, 2)``, ``(1, 0, 2, 3)`` and ``(1, 0, 3, 2)``. The conversion back fails when the tensor it converts, which in a transpose chain can be an intermediate one, has a last dim that is not a multiple of 16 and more than one 2D slice, e.g. ``(0, 2, 1, 3)`` or ``(1, 2, 3, 0)`` on a ``[4, 1, 64, 50]`` input; an interleaved output works
     )doc";
 
     ttnn::bind_function<"permute">(
