@@ -740,7 +740,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         # align_num_cached_tokens_to_sdpa applies locally.
         "resumed_prefill_token_alignment": SDPA_CHUNK_ALIGN,
         "supports_sample_on_device": True,
-        "supports_device_grammar": True,
+        "supports_device_grammar": os.environ.get("GEMMA4_DEVICE_GRAMMAR", "1") != "0",
         # prefill_forward_text routes a nonzero start_pos to the chunked SDPA and
         # floors the offset to resumed_prefill_token_alignment, so a prompt split
         # across engine steps needs no new prefill code.
