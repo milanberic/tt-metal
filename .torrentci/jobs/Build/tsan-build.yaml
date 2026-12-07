@@ -1,6 +1,6 @@
 ---
 # The TSan build the shadow test jobs install from; never required.
-# Runs as a VM guest: a TSan binary re-execs itself without ASLR on a
+# Probe comment c1. Runs as a VM guest: a TSan binary re-execs itself without ASLR on a
 # high-entropy-ASLR kernel, which a Pod's seccomp profile refuses, and the
 # guest kernel's own entropy never takes that path.
 jobs:
@@ -78,6 +78,8 @@ jobs:
         shell:
           run:
             - date -u +%FT%TZ > diag.txt
+            - find build -name '*.pch' -exec sha256sum {} + >> diag.txt 2>&1 || true
+            - cat build/generated/tt_metal/impl/version.hpp >> diag.txt 2>&1 || true
             - ccache -s >> diag.txt 2>&1 || true
             - ccache --print-stats >> diag.txt 2>&1 || true
             - ccache -p 2>&1 | grep -E "remote|secondary|base_dir|sloppiness|cache_dir|hash_dir" >> diag.txt || true
