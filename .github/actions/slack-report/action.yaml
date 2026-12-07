@@ -10,8 +10,15 @@ inputs:
 runs:
   using: "composite"
   steps:
+    # An unset secret reaches us as an empty string; slack-github-action then fails the step
+    # ("Missing input! Either a method or webhook is required"), adding a red step to a job
+    # that already failed. Warn and skip instead.
+    - name: Warn about missing Slack webhook
+      if: ${{ github.ref == 'refs/heads/main' && inputs.slack_webhook_url == '' }}
+      shell: bash
+      run: echo "::warning title=slack-report::slack_webhook_url is empty (secret not set for this workflow); skipping Slack notification"
     - name: Report Github Pipeline Status Slack Action
-      if: ${{ github.ref == 'refs/heads/main' }}
+      if: ${{ github.ref == 'refs/heads/main' && inputs.slack_webhook_url != '' }}
       uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
       with:
         webhook: ${{ inputs.slack_webhook_url }}
